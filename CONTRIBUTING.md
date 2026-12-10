@@ -76,7 +76,7 @@ BioCosmos/
   ```
 - **Hardware**: The backend loads CLIP and UNICOM models at startup. A CUDA or Apple Silicon GPU is used automatically when available; CPU works but image embedding is slow. Plan for tens of gigabytes of disk space for the full dataset (embeddings alone take ~15 GB).
 - **Network on first start**: Downloads CLIP (`openai/clip-vit-base-patch32`) into `~/.cache/huggingface` and UNICOM weights into `~/.cache/unicom`. Startup also fetches LepTraits from GitHub and resolves uncached institution codes via GBIF (both degrade gracefully offline).
-- **Optional**: Docker with Docker Compose; an OpenAI-compatible LLM endpoint for agentic search and AI species summaries.
+- **Optional**: Docker with Docker Compose, or [Podman](#podman); an OpenAI-compatible LLM endpoint for agentic search and AI species summaries.
 
 ### 1. Clone and install dependencies
 
@@ -350,7 +350,7 @@ docker compose up -d           # start in background
 docker compose down            # stop
 ```
 
-### Manual Docker / Podman builds
+### Manual Docker builds
 
 Build both images with the **repository root** as the build context so the backend image can access `pyproject.toml`, `uv.lock`, and `packages/`:
 
@@ -358,6 +358,73 @@ Build both images with the **repository root** as the build context so the backe
 docker build -t biocosmos-backend -f backend/Dockerfile .
 docker build -t biocosmos-frontend -f Dockerfile.frontend .
 ```
+
+### Podman
+
+Podman runs the same Dockerfiles and `docker-compose.yml` without a daemon, rootless by default.
+
+#### Install
+
+- **macOS**: Podman runs containers in a Linux VM. The default VM (2 GB of memory) is too small for the backend, which loads CLIP, UNICOM, and DuckDB:
+  ```bash
+  brew install podman
+  podman machine init --cpus 4 --memory 8192 --disk-size 100
+  podman machine start
+  ```
+  Only paths under your home directory are shared with the VM by default, so keep the repository and data directories there. The VM has no access to the GPU, so the backend runs on CPU.
+- **Linux**: Install `podman` from your distribution's packages (for example, `sudo dnf install podman` or `sudo apt install podman`).
+
+For Compose, install [`podman-compose`](https://github.com/containers/podman-compose) 1.1 or later (`pip install podman-compose`, or your package manager). `podman compose` delegates to `docker-compose` if it is installed, otherwise to `podman-compose`. Older `podman-compose` releases do not understand the optional `env_file` entry in `docker-compose.yml`.
+
+#### Build
+
+Build from the repository root, as with Docker:
+
+```bash
+podman build -t biocosmos-backend -f backend/Dockerfile .
+podman build -t biocosmos-frontend -f Dockerfile.frontend .
+```
+
+Podman reads the root `.containerignore` for **both** images; `backend/Dockerfile.dockerignore` and `.dockerignore` apply only to Docker BuildKit. When a Dockerfile starts copying a new path, check that `.containerignore` does not exclude it, and add any new local data or generated directory to it so it stays out of the build context. If Podman asks which registry to pull a short image name such as `python:3.12-slim` from, choose `docker.io`.
+
+#### Run with Compose
+
+```bash
+podman compose up --build      # build and start in foreground
+podman compose up -d           # start in background
+podman compose down            # stop
+```
+
+- **CPU-only hosts and macOS**: Remove the backend's `deploy` block from `docker-compose.yml` (keep that edit out of commits), since there is no NVIDIA device to reserve.
+- **NVIDIA GPU on Linux**: Podman reaches the GPU through CDI rather than the Docker NVIDIA runtime. Install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), then generate the device spec and confirm the GPU is visible:
+  ```bash
+  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+  podman run --rm --device nvidia.com/gpu=all docker.io/library/ubuntu nvidia-smi -L
+  ```
+  Recent `podman-compose` releases translate the `deploy` reservation into these CDI devices. If `podman exec biocosmos-backend-lite ls /dev/nvidia0` finds no device, replace the `deploy` block with `devices: ["nvidia.com/gpu=0"]`.
+- **SELinux (Fedora, RHEL)**: Bind mounts are denied unless relabeled. Append `:Z` to each volume in `docker-compose.yml` (for example, `./backend/duck_db:/app/duck_db:Z`), or pass it with `-v` when running containers by hand.
+
+#### Run without Compose
+
+Put both containers on a shared network so the frontend can reach the backend by name:
+
+```bash
+podman network create biocosmos
+
+podman run -d --name backend --network biocosmos -p 8000:8000 \
+  --env-file backend/.env \
+  -e DUCK_DIR=/app/duck_db -e LANCE_DIR=/app/lance_db -e IMAGE_DIR=/app/images \
+  -e IMAGE_META_DIR=/app/data -e GBIF_DIR=/app/data -e COL_DIR=/app/data/col \
+  -v ./backend/duck_db:/app/duck_db -v ./backend/lance_db_lite:/app/lance_db \
+  -v ./backend/data:/app/data -v ./backend/static:/app/static -v ./public/images:/app/images \
+  -v biocosmos-model-cache:/root/.cache \
+  biocosmos-backend
+
+podman run -d --name frontend --network biocosmos -p 3000:3000 \
+  -e API_HOST=http://backend:8000 biocosmos-frontend
+```
+
+The `-e` paths override the host paths in `backend/.env`, which then supplies only the optional settings such as `LLM_API_KEY`. The named `biocosmos-model-cache` volume keeps the CLIP and UNICOM weights (and the default Catalogue of Life index) between container restarts instead of downloading them on every start. Add `--device nvidia.com/gpu=all` to the backend for a GPU, and `:Z` to each `-v` under SELinux. Check startup with `podman logs -f backend`, and remove everything with `podman rm -f backend frontend && podman network rm biocosmos`.
 
 In containerized deployments, set `col.cache_dir` in `backend/app/configs/config.yaml` to a path inside `DUCK_DIR` so the Catalogue of Life index persists across container restarts.
 
